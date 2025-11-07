@@ -10,6 +10,7 @@ import { Tables } from "@/supabase/types"
 import { ChatMessage, ChatPayload, LLMID, ModelProvider } from "@/types"
 import { useRouter } from "next/navigation"
 import { useContext, useEffect, useRef } from "react"
+import { toast } from "sonner"
 import { LLM_LIST } from "../../../lib/models/llm/llm-list"
 import {
   createTempMessages,
@@ -196,6 +197,27 @@ export const useChatHandler = () => {
     const startingInput = messageContent
 
     try {
+      // Early validation
+      if (!chatSettings) {
+        toast.error("Chat settings not initialized. Please refresh the page.")
+        return
+      }
+
+      if (!profile) {
+        toast.error("Profile not found. Please log in again.")
+        return
+      }
+
+      if (!selectedWorkspace) {
+        toast.error("No workspace selected. Please select a workspace.")
+        return
+      }
+
+      if (!messageContent.trim()) {
+        toast.error("Please enter a message.")
+        return
+      }
+
       setUserInput("")
       setIsGenerating(true)
       setIsPromptPickerOpen(false)
@@ -205,7 +227,7 @@ export const useChatHandler = () => {
       const newAbortController = new AbortController()
       setAbortController(newAbortController)
 
-      const modelData = [
+      const allAvailableModels = [
         ...models.map(model => ({
           modelId: model.model_id as LLMID,
           modelName: model.name,
@@ -217,7 +239,28 @@ export const useChatHandler = () => {
         ...LLM_LIST,
         ...availableLocalModels,
         ...availableOpenRouterModels
-      ].find(llm => llm.modelId === chatSettings?.model)
+      ]
+
+      console.log("Current model setting:", chatSettings.model)
+      console.log(
+        "Available models:",
+        allAvailableModels.map(m => m.modelId)
+      )
+
+      const modelData = allAvailableModels.find(
+        llm => llm.modelId === chatSettings?.model
+      )
+
+      if (!modelData) {
+        toast.error(
+          `Model "${chatSettings.model}" not found. Please select a valid model in settings.`
+        )
+        setIsGenerating(false)
+        setUserInput(startingInput)
+        return
+      }
+
+      console.log("Selected model data:", modelData)
 
       validateChatSettings(
         chatSettings,
@@ -382,10 +425,15 @@ export const useChatHandler = () => {
 
       setIsGenerating(false)
       setFirstTokenReceived(false)
-    } catch (error) {
+    } catch (error: any) {
+      console.error("Error sending message:", error)
       setIsGenerating(false)
       setFirstTokenReceived(false)
       setUserInput(startingInput)
+
+      // Show error to user
+      const errorMessage = error?.message || "Failed to send message"
+      toast.error(errorMessage)
     }
   }
 
@@ -412,7 +460,6 @@ export const useChatHandler = () => {
 
   return {
     chatInputRef,
-    prompt,
     handleNewChat,
     handleSendMessage,
     handleFocusChatInput,

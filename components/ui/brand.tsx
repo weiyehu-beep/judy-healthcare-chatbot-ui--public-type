@@ -1,8 +1,8 @@
 "use client"
 
 import Link from "next/link"
+import Image from "next/image"
 import { FC } from "react"
-import { ChatbotUISVG } from "../icons/chatbotui-svg"
 
 interface BrandProps {
   theme?: "dark" | "light"
@@ -11,16 +11,30 @@ interface BrandProps {
 export const Brand: FC<BrandProps> = ({ theme = "dark" }) => {
   return (
     <Link
-      className="flex cursor-pointer flex-col items-center hover:opacity-50"
-      href="https://www.chatbotui.com"
+      className="flex cursor-pointer flex-col items-center gap-3 transition-opacity hover:opacity-80"
+      href="https://health.judy.ai" // or your own site if you have one
       target="_blank"
       rel="noopener noreferrer"
     >
-      <div className="mb-2">
-        <ChatbotUISVG theme={theme === "dark" ? "dark" : "light"} scale={0.3} />
+      {/* Logo Section */}
+      <Image
+        src="/judy-logo.png" // make sure your logo file is placed in /public
+        alt="Judy Healthcare Logo"
+        width={72}
+        height={72}
+        className="rounded-lg"
+        priority
+      />
+
+      {/* Title Section */}
+      <div className="text-center text-3xl font-semibold tracking-tight">
+        Judy Healthcare Chatbot
       </div>
 
-      <div className="text-4xl font-bold tracking-wide">Chatbot UI</div>
+      {/* Tagline (optional) */}
+      <p className="text-muted-foreground text-center text-sm">
+        Empowering healthcare support with AI-driven insights
+      </p>
     </Link>
   )
 }

@@ -1,17 +1,17 @@
+"use client"
+
 import { ChatbotUIContext } from "@/context/context"
 import { getAssistantCollectionsByAssistantId } from "@/db/assistant-collections"
 import { getAssistantFilesByAssistantId } from "@/db/assistant-files"
 import { getAssistantToolsByAssistantId } from "@/db/assistant-tools"
 import { getCollectionFilesByCollectionId } from "@/db/collection-files"
 import useHotkey from "@/lib/hooks/use-hotkey"
-import { LLM_LIST } from "@/lib/models/llm/llm-list"
 import { Tables } from "@/supabase/types"
 import { LLMID } from "@/types"
-import { IconChevronDown, IconRobotFace } from "@tabler/icons-react"
+import { IconRobotFace, IconChevronDown } from "@tabler/icons-react"
 import Image from "next/image"
 import { FC, useContext, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { ModelIcon } from "../models/model-icon"
 import { Button } from "../ui/button"
 import {
   DropdownMenu,
@@ -20,15 +20,17 @@ import {
 } from "../ui/dropdown-menu"
 import { Input } from "../ui/input"
 import { QuickSettingOption } from "./quick-setting-option"
-import { set } from "date-fns"
+
+// ----------------------------------------
+// Toggle this to hide the quick-settings entirely (optional)
+// ----------------------------------------
+const HIDE_QUICK_SETTINGS =
+  process.env.NEXT_PUBLIC_HIDE_QUICK_SETTINGS === "1" ? true : false
 
 interface QuickSettingsProps {}
 
-export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
+const QuickSettingsImpl: FC<QuickSettingsProps> = ({}) => {
   const { t } = useTranslation()
-
-  useHotkey("p", () => setIsOpen(prevState => !prevState))
-
   const {
     presets,
     assistants,
@@ -51,11 +53,13 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
   const [search, setSearch] = useState("")
   const [loading, setLoading] = useState(false)
 
+  useHotkey("p", () => setIsOpen(prev => !prev))
+
   useEffect(() => {
     if (isOpen) {
       setTimeout(() => {
         inputRef.current?.focus()
-      }, 100) // FIX: hacky
+      }, 100)
     }
   }, [isOpen])
 
@@ -63,25 +67,29 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
     item: Tables<"presets"> | Tables<"assistants"> | null,
     contentType: "presets" | "assistants" | "remove"
   ) => {
-    console.log({ item, contentType })
     if (contentType === "assistants" && item) {
       setSelectedAssistant(item as Tables<"assistants">)
       setLoading(true)
-      let allFiles = []
+
+      let allFiles: any[] = []
       const assistantFiles = (await getAssistantFilesByAssistantId(item.id))
         .files
       allFiles = [...assistantFiles]
+
       const assistantCollections = (
         await getAssistantCollectionsByAssistantId(item.id)
       ).collections
+
       for (const collection of assistantCollections) {
         const collectionFiles = (
           await getCollectionFilesByCollectionId(collection.id)
         ).files
         allFiles = [...allFiles, ...collectionFiles]
       }
+
       const assistantTools = (await getAssistantToolsByAssistantId(item.id))
         .tools
+
       setSelectedTools(assistantTools)
       setChatFiles(
         allFiles.map(file => ({
@@ -100,6 +108,7 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
       setChatFiles([])
       setSelectedTools([])
     } else {
+      // remove
       setSelectedPreset(null)
       setSelectedAssistant(null)
       setChatFiles([])
@@ -122,13 +131,16 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
     }
 
     setChatSettings({
-      model: item.model as LLMID,
-      prompt: item.prompt,
-      temperature: item.temperature,
-      contextLength: item.context_length,
-      includeProfileContext: item.include_profile_context,
-      includeWorkspaceInstructions: item.include_workspace_instructions,
-      embeddingsProvider: item.embeddings_provider as "openai" | "local"
+      model: (item as any).model as LLMID,
+      prompt: (item as any).prompt,
+      temperature: (item as any).temperature,
+      contextLength: (item as any).context_length,
+      includeProfileContext: (item as any).include_profile_context,
+      includeWorkspaceInstructions: (item as any)
+        .include_workspace_instructions,
+      embeddingsProvider: (item as any).embeddings_provider as
+        | "openai"
+        | "local"
     })
   }
 
@@ -158,7 +170,6 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
         selectedAssistant.temperature !== chatSettings.temperature
       )
     }
-
     return false
   }
 
@@ -178,64 +189,42 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
         image => image.path === selectedAssistant?.image_path
       )?.base64 || ""
 
-  const modelDetails = LLM_LIST.find(
-    model => model.modelId === selectedPreset?.model
-  )
-
   return (
     <DropdownMenu
       open={isOpen}
-      onOpenChange={isOpen => {
-        setIsOpen(isOpen)
+      onOpenChange={open => {
+        setIsOpen(open)
         setSearch("")
       }}
     >
+      {/* ---------- Trigger (top-right) ---------- */}
       <DropdownMenuTrigger asChild className="max-w-[400px]" disabled={loading}>
-        <Button variant="ghost" className="flex space-x-3 text-lg">
-          {selectedPreset && (
-            <ModelIcon
-              provider={modelDetails?.provider || "custom"}
-              width={32}
-              height={32}
+        <Button variant="ghost" className="flex items-center space-x-3 text-lg">
+          {/* Avatar: show assistant image if selected, else generic face */}
+          {selectedAssistantImage ? (
+            <Image
+              className="rounded"
+              src={selectedAssistantImage}
+              alt="Assistant"
+              width={28}
+              height={28}
+            />
+          ) : (
+            <IconRobotFace
+              className="bg-primary text-secondary border-primary rounded border p-1"
+              size={28}
             />
           )}
-
-          {selectedAssistant &&
-            (selectedAssistantImage ? (
-              <Image
-                className="rounded"
-                src={selectedAssistantImage}
-                alt="Assistant"
-                width={28}
-                height={28}
-              />
-            ) : (
-              <IconRobotFace
-                className="bg-primary text-secondary border-primary rounded border-DEFAULT p-1"
-                size={28}
-              />
-            ))}
-
-          {loading ? (
-            <div className="animate-pulse">Loading assistant...</div>
-          ) : (
-            <>
-              <div className="overflow-hidden text-ellipsis">
-                {isModified &&
-                  (selectedPreset || selectedAssistant) &&
-                  "Modified "}
-
-                {selectedPreset?.name ||
-                  selectedAssistant?.name ||
-                  t("Quick Settings")}
-              </div>
-
-              <IconChevronDown className="ml-1" />
-            </>
-          )}
+          {/* Hard-coded label so model id never leaks */}
+          <div className="overflow-hidden text-ellipsis">
+            {isModified && (selectedPreset || selectedAssistant) && "Modified "}
+            {"Judy"}
+          </div>
+          <IconChevronDown className="ml-1" />
         </Button>
       </DropdownMenuTrigger>
 
+      {/* ---------- Content ---------- */}
       <DropdownMenuContent
         className="min-w-[300px] max-w-[500px] space-y-4"
         align="start"
@@ -258,14 +247,11 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
                 contentType={selectedPreset ? "presets" : "assistants"}
                 isSelected={true}
                 item={
-                  selectedPreset ||
-                  (selectedAssistant as
+                  (selectedPreset || selectedAssistant) as
                     | Tables<"presets">
-                    | Tables<"assistants">)
+                    | Tables<"assistants">
                 }
-                onSelect={() => {
-                  handleSelectQuickSetting(null, "remove")
-                }}
+                onSelect={() => handleSelectQuickSetting(null, "remove")}
                 image={selectedPreset ? "" : selectedAssistantImage}
               />
             )}
@@ -282,10 +268,10 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
                   key={item.id}
                   contentType={contentType as "presets" | "assistants"}
                   isSelected={false}
-                  item={item}
+                  item={item as any}
                   onSelect={() =>
                     handleSelectQuickSetting(
-                      item,
+                      item as any,
                       contentType as "presets" | "assistants"
                     )
                   }
@@ -306,3 +292,10 @@ export const QuickSettings: FC<QuickSettingsProps> = ({}) => {
     </DropdownMenu>
   )
 }
+
+export const QuickSettings: FC<QuickSettingsProps> = props => {
+  if (HIDE_QUICK_SETTINGS) return null
+  return <QuickSettingsImpl {...props} />
+}
+
+export default QuickSettings

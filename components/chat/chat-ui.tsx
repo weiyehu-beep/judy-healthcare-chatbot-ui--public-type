@@ -19,6 +19,12 @@ import { ChatMessages } from "./chat-messages"
 import { ChatScrollButtons } from "./chat-scroll-buttons"
 import { ChatSecondaryButtons } from "./chat-secondary-buttons"
 
+// >>> ADD THIS <<<
+const DEFAULT_MODEL =
+  (process.env.NEXT_PUBLIC_DEFAULT_MODEL as LLMID) ?? ("gpt-4o" as LLMID)
+
+// <<<
+
 interface ChatUIProps {}
 
 export const ChatUI: FC<ChatUIProps> = ({}) => {
@@ -61,7 +67,6 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
     const fetchData = async () => {
       await fetchMessages()
       await fetchChat()
-
       scrollToBottom()
       setIsAtBottom(true)
     }
@@ -118,12 +123,10 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
     )
 
     const messageFileItems = await Promise.all(messageFileItemPromises)
-
     const uniqueFileItems = messageFileItems.flatMap(item => item.file_items)
     setChatFileItems(uniqueFileItems)
 
     const chatFiles = await getChatFilesByChatId(params.chatid as string)
-
     setChatFiles(
       chatFiles.files.map(file => ({
         id: file.id,
@@ -161,7 +164,6 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
 
       if (assistant) {
         setSelectedAssistant(assistant)
-
         const assistantTools = (
           await getAssistantToolsByAssistantId(assistant.id)
         ).tools
@@ -170,6 +172,8 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
     }
 
     setSelectedChat(chat)
+
+    // Initial settings from DB
     setChatSettings({
       model: chat.model as LLMID,
       prompt: chat.prompt,
@@ -179,11 +183,31 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
       includeWorkspaceInstructions: chat.include_workspace_instructions,
       embeddingsProvider: chat.embeddings_provider as "openai" | "local"
     })
+
+    // >>> ADD THIS fallback to guarantee a model <<<
+    setChatSettings(prev => {
+      if (!prev) {
+        return {
+          model: DEFAULT_MODEL,
+          prompt: chat.prompt ?? "",
+          temperature: chat.temperature ?? 0.5,
+          contextLength: chat.context_length ?? 4096,
+          includeProfileContext: chat.include_profile_context ?? true,
+          includeWorkspaceInstructions:
+            chat.include_workspace_instructions ?? true,
+          embeddingsProvider:
+            (chat.embeddings_provider as "openai" | "local") ?? "openai"
+        }
+      }
+      if (!prev.model) {
+        return { ...prev, model: DEFAULT_MODEL }
+      }
+      return prev
+    })
+    // <<<
   }
 
-  if (loading) {
-    return <Loading />
-  }
+  if (loading) return <Loading />
 
   return (
     <div className="relative flex h-full flex-col items-center">
@@ -197,9 +221,13 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
         />
       </div>
 
-      <div className="absolute right-4 top-1 flex h-[40px] items-center space-x-2">
-        <ChatSecondaryButtons />
-      </div>
+      {/* top-right controls hidden for demo */}
+      {false && (
+        <div className="absolute right-4 top-1 flex h-[40px] items-center space-x-2">
+          {/* <QuickSettings /> */}
+          <ChatSecondaryButtons />
+        </div>
+      )}
 
       <div className="bg-secondary flex max-h-[50px] min-h-[50px] w-full items-center justify-center border-b-2 font-bold">
         <div className="max-w-[200px] truncate sm:max-w-[400px] md:max-w-[500px] lg:max-w-[600px] xl:max-w-[700px]">
@@ -212,9 +240,7 @@ export const ChatUI: FC<ChatUIProps> = ({}) => {
         onScroll={handleScroll}
       >
         <div ref={messagesStartRef} />
-
         <ChatMessages />
-
         <div ref={messagesEndRef} />
       </div>
 
