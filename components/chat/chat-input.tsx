@@ -1,3 +1,5 @@
+"use client";
+
 import { ChatbotUIContext } from "@/context/context";
 import useHotkey from "@/lib/hooks/use-hotkey";
 import { LLM_LIST } from "@/lib/models/llm/llm-list";
@@ -6,8 +8,7 @@ import {
   IconBolt,
   IconCirclePlus,
   IconPlayerStopFilled,
-  IconSend,
-  IconPhoto
+  IconSend
 } from "@tabler/icons-react";
 import Image from "next/image";
 import { FC, useContext, useEffect, useRef, useState } from "react";
@@ -74,15 +75,14 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
     setNewMessageContentToPreviousUserMessage
   } = useChatHistoryHandler();
 
-  // “选择附件” input
+  // 原“选择附件” input（保留）
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // 新增：胸片上传 input
-  const xrayInputRef = useRef<HTMLInputElement>(null);
 
-  // —— 开关：true = 直接输出模型原文；false = 输出格式化“绿色卡片文本” —— //
+  // —— 开关：true = 输出端点原文；false = 输出解析简报
   const RAW_MODE = true;
 
-  /* -------- 稳健取 JSON -------- */
+  /* ----------------------- 通用工具 ----------------------- */
+
   const fetchJsonOrThrow = async (res: Response) => {
     const text = await res.text();
     let json: any = null;
@@ -97,9 +97,8 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
     return json;
   };
 
-  /* -------- 上传并返回 s3Uri（优先服务端直传，其次预签名） -------- */
   const uploadAndGetS3Uri = async (file: File): Promise<string> => {
-    // A. /api/s3-upload（如果你实现了）
+    // A. server 直传（可选）
     try {
       const fd = new FormData();
       fd.append("file", file);
@@ -110,15 +109,17 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
       } else if (upRes.status !== 404) {
         await fetchJsonOrThrow(upRes);
       }
-    } catch {/* ignore */}
+    } catch (e) {
+      console.warn("s3-upload 直传失败，尝试预签名：", e);
+    }
 
-    // B. 预签名直传
+    // B. 预签名上传
     const presignRes = await fetch("/api/s3-presign", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         filename: file.name,
-        contentType: file.type || "image/jpeg"
+        contentType: file.type || "application/octet-stream"
       })
     });
     const presign = await fetchJsonOrThrow(presignRes);
@@ -126,14 +127,13 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
     const putRes = await fetch(presign.url, {
       method: "PUT",
       body: file,
-      headers: { "content-type": file.type || "image/jpeg" }
+      headers: { "content-type": file.type || "application/octet-stream" }
     });
     if (!putRes.ok) throw new Error(`S3 PUT failed: HTTP ${putRes.status}`);
 
     return presign.s3Uri as string;
   };
 
-  /* -------- 统一从 infer 结果里拿概率/阈值/结论（仅在 RAW_MODE=false 用） -------- */
   function extractProbsAndConclusion(infer: any) {
     const probsTop = infer?.probabilities;
     const probsRaw = infer?.raw?.probabilities;
@@ -142,7 +142,6 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
     const scoreRaw =
       typeof infer?.raw?.score === "number" ? infer.raw.score : undefined;
 
-    // 兼容 prob_pneumonia / prob_normal
     const pP =
       typeof probsTop?.PNEUMONIA === "number"
         ? probsTop.PNEUMONIA
@@ -177,19 +176,53 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
     return { pP: Number(pP) || 0, pN: Number(pN) || 0, threshold, conclusion };
   }
 
-  /* -------- 上传胸片 → 推理 → 输出 -------- */
+  /* ----------------------- 推理入口 ----------------------- */
+
+  // 胸片：上传 → /api/infer（带 S3 回退 & 超时 & 日志）
   const handleUploadXray = async (file: File) => {
+    console.log("🔥 handleUploadXray:", file.name, file.type, file.size);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60_000);
+
     try {
-      toast.loading("上传并推理中…", { id: "xray" });
+      toast.loading("上传胸片并推理中…", { id: "xray" });
 
-      const s3Uri = await uploadAndGetS3Uri(file);
+      let s3Uri: string | null = null;
 
-      const inferRes = await fetch("/api/infer", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ s3Uri, rawOnly: RAW_MODE })
-      });
+      try {
+        console.log("📤 S3 uploading…");
+        s3Uri = await uploadAndGetS3Uri(file);
+        console.log("✅ S3 uploaded:", s3Uri);
+      } catch (err) {
+        console.warn("⚠️ S3 失败，改用直接上传到 /api/infer：", err);
+      }
+
+      let inferRes: Response;
+      if (s3Uri) {
+        inferRes = await fetch("/api/infer?type=image", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            s3Uri,
+            filename: file.name,
+            mime: file.type || "image/jpeg",
+            rawOnly: RAW_MODE
+          }),
+          signal: controller.signal
+        });
+      } else {
+        const fd = new FormData();
+        fd.append("file", file, file.name);
+        fd.append("rawOnly", String(RAW_MODE));
+        inferRes = await fetch("/api/infer?type=image", {
+          method: "POST",
+          body: fd,
+          signal: controller.signal
+        });
+      }
+
       const infer = await fetchJsonOrThrow(inferRes);
+      console.log("🧠 /api/infer result:", infer);
 
       if (RAW_MODE) {
         const rawText =
@@ -198,13 +231,11 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
             : typeof infer?.raw === "string"
             ? infer.raw
             : JSON.stringify(infer?.raw ?? infer, null, 2);
-
         handleSendMessage(rawText, chatMessages, false);
-        toast.success("已输出模型原文", { id: "xray" });
+        toast.success("已输出端点原文", { id: "xray" });
         return;
       }
 
-      // 解析模式
       if (infer?.warning === "unparsed") {
         const rawText =
           typeof infer.raw === "string"
@@ -215,7 +246,7 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
           chatMessages,
           false
         );
-        toast.info("已返回端点原文，便于你查看真实字段", { id: "xray" });
+        toast.info("已返回端点原文", { id: "xray" });
         return;
       }
 
@@ -225,15 +256,94 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
         `P[PNEUMONIA]=${(pP * 100).toFixed(1)}% | ` +
         `P[NORMAL]=${(pN * 100).toFixed(1)}% | ` +
         `threshold=${threshold.toFixed(2)} → Conclusion: likely ${conclusion}`;
-
       handleSendMessage(reply, chatMessages, false);
       toast.success("推理完成", { id: "xray" });
     } catch (e: any) {
-      toast.error(`推理失败：${e?.message || "unknown error"}`, { id: "xray" });
+      console.error("❌ X-ray inference failed:", e);
+      const msg =
+        e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
+      toast.error(`推理失败：${msg}`, { id: "xray" });
+    } finally {
+      clearTimeout(timeout);
     }
   };
 
-  /* -------- 聚焦输入框 -------- */
+  // CSV：上传 → /api/infer（带回退 & 超时 & 日志）
+  const handleUploadCSV = async (file: File) => {
+    console.log("🔥 handleUploadCSV:", file.name, file.type, file.size);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60_000);
+
+    try {
+      toast.loading("上传 CSV 并推理中…", { id: "csv" });
+
+      let s3Uri: string | null = null;
+
+      try {
+        console.log("📤 S3 uploading CSV…");
+        s3Uri = await uploadAndGetS3Uri(file);
+        console.log("✅ S3 uploaded:", s3Uri);
+      } catch (err) {
+        console.warn("⚠️ S3 失败，改用直接上传到 /api/infer：", err);
+      }
+
+      let inferRes: Response;
+      if (s3Uri) {
+        inferRes = await fetch("/api/infer?type=csv", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            s3Uri,
+            filename: file.name,
+            mime: file.type || "text/csv",
+            rawOnly: RAW_MODE
+          }),
+          signal: controller.signal
+        });
+      } else {
+        const fd = new FormData();
+        fd.append("file", file, file.name);
+        fd.append("rawOnly", String(RAW_MODE));
+        inferRes = await fetch("/api/infer?type=csv", {
+          method: "POST",
+          body: fd,
+          signal: controller.signal
+        });
+      }
+
+      const infer = await fetchJsonOrThrow(inferRes);
+      console.log("🧮 /api/infer CSV result:", infer);
+
+      if (RAW_MODE) {
+        const rawText =
+          typeof infer?.rawText === "string"
+            ? infer.rawText
+            : typeof infer?.raw === "string"
+            ? infer.raw
+            : JSON.stringify(infer?.raw ?? infer, null, 2);
+        handleSendMessage(rawText, chatMessages, false);
+        toast.success("已输出端点原文", { id: "csv" });
+        return;
+      }
+
+      const text =
+        typeof infer?.summary === "string"
+          ? infer.summary
+          : JSON.stringify(infer, null, 2);
+      handleSendMessage(`CSV inference result:\n${text}`, chatMessages, false);
+      toast.success("推理完成", { id: "csv" });
+    } catch (e: any) {
+      console.error("❌ CSV inference failed:", e);
+      const msg =
+        e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
+      toast.error(`推理失败：${msg}`, { id: "csv" });
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  /* ----------------------- 其它交互 ----------------------- */
+
   useEffect(() => {
     setTimeout(() => {
       handleFocusChatInput();
@@ -278,9 +388,7 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
 
     if (
       isAssistantPickerOpen &&
-      (event.key === "Tab" ||
-        event.key === "ArrowUp" ||
-        event.key === "ArrowDown")
+      (event.key === "Tab" || event.key === "ArrowUp" || event.key === "ArrowDown")
     ) {
       event.preventDefault();
       setFocusAssistant(!focusAssistant);
@@ -307,6 +415,8 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
       }
     }
   };
+
+  /* ----------------------- UI ----------------------- */
 
   return (
     <>
@@ -360,48 +470,25 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
           <ChatCommandInput />
         </div>
 
-        <>
-          {/* 原附件按钮 */}
-          <IconCirclePlus
-            className="absolute bottom-[12px] left-3 cursor-pointer p-1 hover:opacity-50"
-            size={32}
-            onClick={() => fileInputRef.current?.click()}
-          />
+        {/* 左侧：原附件按钮（保留） */}
+        <IconCirclePlus
+          className="absolute bottom-[12px] left-3 cursor-pointer p-1 hover:opacity-50"
+          size={32}
+          onClick={() => fileInputRef.current?.click()}
+        />
 
-          <Input
-            ref={fileInputRef}
-            className="hidden"
-            type="file"
-            onChange={e => {
-              if (!e.target.files) return;
-              handleSelectDeviceFile(e.target.files[0]);
-            }}
-            accept={filesToAccept}
-          />
+        <Input
+          ref={fileInputRef}
+          className="hidden"
+          type="file"
+          onChange={(e) => {
+            if (!e.target.files) return;
+            handleSelectDeviceFile(e.target.files[0]);
+          }}
+          accept={filesToAccept}
+        />
 
-          {/* 新增：胸片上传并推理 */}
-          <span
-            className="absolute bottom-[12px] left-12 cursor-pointer p-1 hover:opacity-50"
-            role="button"
-            aria-label="上传胸片并推理"
-            onClick={() => xrayInputRef.current?.click()}
-          >
-            <IconPhoto size={32} />
-          </span>
-
-          <Input
-            ref={xrayInputRef}
-            className="hidden"
-            type="file"
-            accept="image/*"
-            onChange={e => {
-              const f = e.target.files?.[0];
-              if (f) handleUploadXray(f);
-              e.currentTarget.value = ""; // 允许重复选择同一文件
-            }}
-          />
-        </>
-
+        {/* 中间：文本输入 */}
         <TextareaAutosize
           textareaRef={chatInputRef}
           className="ring-offset-background placeholder:text-muted-foreground focus-visible:ring-ring text-md flex w/full resize-none rounded-md border-none bg-transparent px-14 py-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
@@ -416,13 +503,17 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
           onCompositionEnd={() => setIsTyping(false)}
         />
 
+        {/* 右侧：快捷胶囊按钮（含胸片/CSV 上传） */}
         <QuickActions
-          onPick={text => {
+          onPick={(text) => {
             handleInputChange(text);
             handleFocusChatInput();
           }}
+          onUploadImage={handleUploadXray}   // 直接把处理函数传进去
+          onUploadCSV={handleUploadCSV}
         />
 
+        {/* 右下角：发送/停止 */}
         <div className="absolute bottom-[14px] right-3 cursor-pointer hover:opacity-50">
           {isGenerating ? (
             <IconPlayerStopFilled

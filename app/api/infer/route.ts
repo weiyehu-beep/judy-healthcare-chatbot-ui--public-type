@@ -1,223 +1,204 @@
+// app/api/infer/route.ts
 export const runtime = "nodejs";
 
 import { NextRequest, NextResponse } from "next/server";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
-import {
-  SageMakerRuntimeClient,
-  InvokeEndpointCommand
-} from "@aws-sdk/client-sagemaker-runtime";
+import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { SageMakerRuntimeClient, InvokeEndpointCommand } from "@aws-sdk/client-sagemaker-runtime";
 
-/** ===== 基本配置（来自 .env） ===== */
+/** ===== 基本配置 ===== */
 const REGION = (process.env.AWS_REGION || "us-west-1").trim();
-const ENDPOINT = (process.env.SAGEMAKER_ENDPOINT_NAME || "").trim();
+const ENDPOINT_IMAGE = (process.env.SAGEMAKER_ENDPOINT_IMAGE || process.env.SAGEMAKER_ENDPOINT_NAME || "").trim();
+const ENDPOINT_CSV   = (process.env.SAGEMAKER_ENDPOINT_CSV || "").trim();
+const R_BACKEND_URL  = (process.env.R_BACKEND_URL || "").replace(/\/+$/,"");
 
-const s3 = new S3Client({ region: REGION });
+const S3_BUCKET_DEFAULT = (process.env.S3_BUCKET || "capstone-pneumonia").trim();
+const S3_BUCKET_CSV     = (process.env.S3_BUCKET_CSV || S3_BUCKET_DEFAULT).trim();
+const S3_PREFIX_CSV     = (process.env.S3_PREFIX_CSV || "csv-uploads").replace(/\/+$/,"");
+
+const s3  = new S3Client({ region: REGION });
 const smr = new SageMakerRuntimeClient({ region: REGION });
 
-/** ===== 工具函数 ===== */
+/** ===== 工具 ===== */
 function parseS3Uri(uri: string) {
   const m = uri.match(/^s3:\/\/([^/]+)\/(.+)$/);
   if (!m) throw new Error(`invalid s3Uri: ${uri}`);
   return { Bucket: m[1], Key: m[2] };
 }
 
-async function streamToBuffer(stream: any): Promise<Buffer> {
-  if (!stream) return Buffer.alloc(0);
-
-  // WHATWG ReadableStream
-  if (typeof stream.getReader === "function") {
-    const reader = stream.getReader();
-    const chunks: Uint8Array[] = [];
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (typeof value === "string") chunks.push(new TextEncoder().encode(value));
-      else if (value instanceof Uint8Array) chunks.push(value);
-      else chunks.push(new Uint8Array(value as any));
-    }
-    return Buffer.concat(chunks);
-  }
-
-  // Node stream
+async function streamToUint8(stream: any): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
-  for await (const chunk of stream as AsyncIterable<unknown>) {
+  for await (const chunk of stream as AsyncIterable<any>) {
     if (typeof chunk === "string") chunks.push(new TextEncoder().encode(chunk));
     else if (chunk instanceof Uint8Array) chunks.push(chunk);
-    else chunks.push(new Uint8Array(chunk as any));
+    else chunks.push(new Uint8Array(chunk));
   }
-  return Buffer.concat(chunks);
+  let total = 0; for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0; for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
 }
 
-const toNum = (x: any) => (Number.isFinite(Number(x)) ? Number(x) : undefined);
-const to01 = (x: any) => {
-  const n = toNum(x);
-  if (n == null) return undefined;
-  return n > 1 ? n / 100 : n;
-};
-
-function getCI<T = any>(obj: any, ...names: string[]): T | undefined {
-  if (!obj || typeof obj !== "object") return undefined;
-  const map = new Map<string, string>();
-  for (const k of Object.keys(obj)) map.set(k.toLowerCase().replace(/[_\s]/g, ""), k);
-  for (const n of names) {
-    const key = map.get(n.toLowerCase().replace(/[_\s]/g, ""));
-    if (key != null) return (obj as any)[key];
-  }
-  return undefined;
+function normalizeCsvText(u8: Uint8Array): string {
+  let txt = new TextDecoder().decode(u8);
+  if (txt.charCodeAt(0) === 0xfeff) txt = txt.slice(1);     // 去 BOM
+  txt = txt.replace(/\r\n/g, "\n").replace(/\r/g, "\n");    // 统一换行
+  return txt.trim();
 }
 
-/** ===== 解析字符串（兜底） ===== */
-function parseFromString(s: string) {
-  const S = s.replace(/％/g, "%");
-  const take = (re: RegExp) => {
-    const m = S.match(re);
-    return m ? to01(m[1]) : undefined;
-  };
-  // P[...] 或 KV
-  let pneu = take(/P\[\s*PNEUMONIA\s*\]\s*[:=]\s*([0-9]*\.?[0-9]+)\s*%?/i);
-  let norm = take(/P\[\s*NORMAL\s*\]\s*[:=]\s*([0-9]*\.?[0-9]+)\s*%?/i);
-  if (pneu == null) pneu = take(/\bPNEUMONIA\b\s*[:=]\s*([0-9]*\.?[0-9]+)\s*%?/i);
-  if (norm == null) norm = take(/\bNORMAL\b\s*[:=]\s*([0-9]*\.?[0-9]+)\s*%?/i);
+// 简单 CSV 解析：逗号分隔、无引号复杂转义，满足你当前样例
+function csvToJson(csv: string): any[] {
+  const lines = csv.split("\n").filter(Boolean);
+  if (lines.length === 0) return [];
+  const headers = lines[0].split(",").map(h => h.trim());
 
-  let thr = take(/THRESH[OLD]*[^0-9\-+eE]*([0-9]*\.?[0-9]+)\s*%?/i);
-  if (thr == null) thr = take(/阈值[^0-9\-+eE]*([0-9]*\.?[0-9]+)\s*%?/i);
+  const parseVal = (v: string) => {
+    const s = v?.trim?.() ?? "";
+    if (/^(true|false)$/i.test(s)) return /^true$/i.test(s);
+    if (s === "" || s.toLowerCase() === "null") return null;
+    if (!isNaN(Number(s))) return Number(s);
+    return s;
+    };
 
-  return {
-    probabilities:
-      pneu != null || norm != null
-        ? {
-            PNEUMONIA: pneu != null ? pneu : 1 - (norm || 0),
-            NORMAL: norm != null ? norm : 1 - (pneu || 0)
-          }
-        : undefined,
-    threshold: thr ?? undefined
-  };
-}
-
-/** ===== 归一化到 {label, score, probabilities, threshold} ===== */
-function normalize(raw: any) {
-  let label: string | undefined;
-  let score: number | undefined;
-  let threshold: number | undefined;
-  let probabilities:
-    | { PNEUMONIA: number; NORMAL: number }
-    | undefined;
-
-  const layers = [raw, raw?.result, raw?.output, raw?.data, raw?.prediction, raw?.inference].filter(Boolean);
-
-  for (const x of layers) {
-    // 情况 A：字符串
-    if (typeof x === "string") {
-      const r = parseFromString(x);
-      if (!probabilities && r.probabilities) probabilities = r.probabilities;
-      if (threshold == null && r.threshold != null) threshold = r.threshold;
-      continue;
+  const rows: any[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(",");
+    if (cols.length === 1 && cols[0].trim() === "") continue;
+    const obj: any = {};
+    for (let j = 0; j < headers.length; j++) {
+      obj[headers[j]] = parseVal(cols[j] ?? "");
     }
-
-    // 情况 B：对象
-    if (x && typeof x === "object") {
-      // 1) 标准 probabilities
-      if (!probabilities && x.probabilities && typeof x.probabilities === "object") {
-        const P = to01(getCI(x.probabilities, "PNEUMONIA", "pneumonia"));
-        const N = to01(getCI(x.probabilities, "NORMAL", "normal"));
-        if (P != null && N != null) probabilities = { PNEUMONIA: P, NORMAL: N };
-        else if (P != null) probabilities = { PNEUMONIA: P, NORMAL: 1 - P };
-        else if (N != null) probabilities = { PNEUMONIA: 1 - N, NORMAL: N };
-      }
-
-      // 2) 你的模型：prob_normal / prob_pneumonia
-      if (!probabilities) {
-        const pP = to01(getCI(x, "prob_pneumonia", "pneumonia_prob", "probpneumonia"));
-        const pN = to01(getCI(x, "prob_normal", "normal_prob", "probnormal"));
-        if (pP != null && pN != null) probabilities = { PNEUMONIA: pP, NORMAL: pN };
-        else if (pP != null) probabilities = { PNEUMONIA: pP, NORMAL: 1 - pP };
-        else if (pN != null) probabilities = { PNEUMONIA: 1 - pN, NORMAL: pN };
-        if (pP != null && score == null) score = pP;
-      }
-
-      // 3) label/score/threshold
-      if (!label) label = getCI(x, "label", "prediction", "pred", "class", "category");
-      if (score == null) score = to01(getCI(x, "score", "confidence", "probability", "p"));
-      if (threshold == null) threshold = to01(getCI(x, "threshold", "thresh", "cutoff", "decisionthreshold", "阈值"));
-
-      // 4) 扫描字符串字段（万一包在字符串里）
-      if (!probabilities) {
-        for (const v of Object.values(x)) {
-          if (typeof v === "string") {
-            const r = parseFromString(v);
-            if (!probabilities && r.probabilities) probabilities = r.probabilities;
-            if (threshold == null && r.threshold != null) threshold = r.threshold;
-          }
-        }
-      }
-    }
+    rows.push(obj);
   }
+  return rows;
+}
 
-  if (!probabilities && label && score != null) {
-    if (String(label).toUpperCase() === "PNEUMONIA" || label === "肺炎")
-      probabilities = { PNEUMONIA: score, NORMAL: 1 - score };
-    else if (String(label).toUpperCase() === "NORMAL" || label === "正常")
-      probabilities = { PNEUMONIA: 1 - score, NORMAL: score };
+async function readBodyAsUint8(req: NextRequest, type: "image" | "csv"): Promise<Uint8Array> {
+  if (req.headers.get("content-type")?.includes("multipart/form-data")) {
+    const form = await req.formData();
+    const file = form.get("file") as File | null;
+    if (!file) throw new Error("No file provided");
+    const ab = await file.arrayBuffer();
+    return new Uint8Array(ab);
+  } else {
+    const { s3Uri } = await req.json();
+    if (!s3Uri) throw new Error("s3Uri required");
+    const { Bucket, Key } = parseS3Uri(s3Uri);
+    const obj = await s3.send(new GetObjectCommand({ Bucket, Key }));
+    const u8 = await streamToUint8(obj.Body as any);
+    if (!u8.byteLength) throw new Error("empty object from S3");
+    return u8;
   }
-
-  if (threshold == null) threshold = 0.76;
-
-  return { label, score, probabilities, threshold };
 }
 
 /** ===== 路由 ===== */
 export async function POST(req: NextRequest) {
+  const type = (new URL(req.url).searchParams.get("type") || "image") as "image" | "csv";
+
   try {
-    const { s3Uri, rawOnly } = await req.json();
-    if (!s3Uri) return NextResponse.json({ error: "s3Uri required" }, { status: 400 });
-    if (!ENDPOINT) return NextResponse.json({ error: "SAGEMAKER_ENDPOINT_NAME not set" }, { status: 500 });
+    // ---------------- CSV：保存到 S3 → 转发 R ----------------
+    if (type === "csv" && R_BACKEND_URL) {
+      // 1) 读取上传的 CSV 字节，并规范文本
+      const u8 = await readBodyAsUint8(req, "csv");
+      const csvText = normalizeCsvText(u8);
+      if (!csvText) return NextResponse.json({ ok:false, error: "CSV is empty" }, { status: 400 });
 
-    const { Bucket, Key } = parseS3Uri(s3Uri);
-    const obj = await s3.send(new GetObjectCommand({ Bucket, Key }));
-    const buf = await streamToBuffer(obj.Body as any);
-    if (!buf?.length) return NextResponse.json({ error: "empty image from S3" }, { status: 502 });
+      // 2) 保存 CSV 到 S3（单独的桶/目录）
+      if (!S3_BUCKET_CSV) {
+        return NextResponse.json({ ok:false, error: "S3 bucket for CSV not configured" }, { status: 500 });
+      }
+      const key = `${S3_PREFIX_CSV}/${Date.now()}.csv`;
+      await s3.send(new PutObjectCommand({
+        Bucket: S3_BUCKET_CSV,
+        Key: key,
+        Body: new TextEncoder().encode(csvText), // 以规范后的 UTF-8 文本保存
+        ContentType: "text/csv"
+      }));
+      const savedCsvS3Uri = `s3://${S3_BUCKET_CSV}/${key}`;
 
-    const payload = JSON.stringify({ image_base64: buf.toString("base64") });
-    const resp = await smr.send(new InvokeEndpointCommand({
-      EndpointName: ENDPOINT,
-      Body: new TextEncoder().encode(payload),
-      ContentType: "application/json",
-      Accept: "application/json"
-    }));
+      // 3) 转 JSON 后调用 R /predict
+      const rows = csvToJson(csvText);
+      const payload = rows.length === 1 ? rows[0] : rows;
 
-    const text = new TextDecoder().decode((resp.Body as Uint8Array) || new Uint8Array());
-    let raw: any; try { raw = JSON.parse(text); } catch { raw = text; }
+      const rResp = await fetch(`${R_BACKEND_URL}/predict`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
 
-    // —— 直出原文模式 —— //
-    if (rawOnly) {
+      const rText = await rResp.text();
+      let parsed: any; try { parsed = JSON.parse(rText); } catch { parsed = rText; }
+
+      if (!rResp.ok) {
+        return NextResponse.json(
+          { ok:false, backend:"R", status:rResp.status, savedCsvS3Uri, error: parsed },
+          { status: 500 }
+        );
+      }
+
       return NextResponse.json({
         ok: true,
-        mode: "raw",
-        region: REGION,
-        endpoint: ENDPOINT,
-        contentType: resp.ContentType || null,
-        rawText: typeof raw === "string" ? raw : JSON.stringify(raw),
-        raw
+        backend: "R",
+        savedCsvS3Uri,
+        raw: parsed
       });
     }
 
-    // —— 解析模式（失败也返回原文） —— //
-    const n = normalize(raw);
-    if (!n.probabilities) {
-      return NextResponse.json({ warning: "unparsed", raw, rawText: text });
+    // ---------------- CSV（无 R_BACKEND_URL）或 图片：走 SageMaker ----------------
+    if (type === "csv" && !ENDPOINT_CSV && !R_BACKEND_URL) {
+      return NextResponse.json({ ok:false, error: "CSV backend missing: set R_BACKEND_URL or SAGEMAKER_ENDPOINT_CSV" }, { status: 500 });
     }
+    if (type === "image" && !ENDPOINT_IMAGE) {
+      return NextResponse.json({ ok:false, error: "SAGEMAKER_ENDPOINT_IMAGE not set" }, { status: 500 });
+    }
+
+    const u8 = await readBodyAsUint8(req, type);
+
+    let invokeBody: Uint8Array;
+    let contentType: string;
+    const endpointName = type === "csv" ? ENDPOINT_CSV : ENDPOINT_IMAGE;
+
+    if (type === "image") {
+      // 你的图像端点协议：JSON { image_base64 }
+      const payload = JSON.stringify({ image_base64: Buffer.from(u8).toString("base64") });
+      invokeBody = new TextEncoder().encode(payload);
+      contentType = "application/json";
+    } else {
+      // CSV 直接字节（当你未来配置了 SAGEMAKER_ENDPOINT_CSV 时）
+      invokeBody = u8;
+      contentType = "text/csv";
+    }
+
+    const resp = await smr.send(new InvokeEndpointCommand({
+      EndpointName: endpointName,
+      Body: invokeBody,
+      ContentType: contentType,
+      Accept: "application/json, text/plain, text/csv"
+    }));
+
+    const rawBuf = Buffer.from(resp.Body as Uint8Array);
+    const text   = rawBuf.toString("utf8");
+    let parsed: any; try { parsed = JSON.parse(text); } catch { parsed = text; }
+
     return NextResponse.json({
-      label:
-        n.label ??
-        (n.probabilities.PNEUMONIA >= n.probabilities.NORMAL ? "PNEUMONIA" : "NORMAL"),
-      score: n.score ?? n.probabilities.PNEUMONIA,
-      probabilities: n.probabilities,
-      threshold: n.threshold,
-      raw
+      ok: true,
+      backend: "sagemaker",
+      type,
+      region: REGION,
+      endpoint: endpointName,
+      requestId: (resp as any)?.$metadata?.requestId,
+      raw: parsed
     });
   } catch (err: any) {
-    console.error("infer error:", err);
-    return NextResponse.json({ error: err?.message || String(err) }, { status: 500 });
+    return NextResponse.json(
+      {
+        ok:false,
+        type,
+        error: err?.message || String(err),
+        statusCode: err?.$metadata?.httpStatusCode || 500,
+        requestId: err?.$metadata?.requestId || err?.requestId || null
+      },
+      { status: 500 }
+    );
   }
 }
 
@@ -225,7 +206,11 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     region: REGION,
-    endpoint: ENDPOINT,
-    expects: "POST { s3Uri, rawOnly? }"
+    imageEndpoint: ENDPOINT_IMAGE || null,
+    csvEndpoint: ENDPOINT_CSV || null,
+    rBackendUrl: R_BACKEND_URL || null,
+    csvBucket: S3_BUCKET_CSV,
+    csvPrefix: S3_PREFIX_CSV,
+    expects: "POST ?type=image|csv with multipart(file) OR JSON { s3Uri }"
   });
 }
