@@ -178,23 +178,21 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
 
   /* ----------------------- 推理入口 ----------------------- */
 
-  // 胸片：上传 → /api/infer（带 S3 回退 & 超时 & 日志）
+  // 胸片：上传 → /api/infer
   const handleUploadXray = async (file: File) => {
     console.log("🔥 handleUploadXray:", file.name, file.type, file.size);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60_000);
 
     try {
-      toast.loading("上传胸片并推理中…", { id: "xray" });
+      toast.loading("uploading X-ray image and predicting…", { id: "xray" });
 
       let s3Uri: string | null = null;
 
       try {
-        console.log("📤 S3 uploading…");
         s3Uri = await uploadAndGetS3Uri(file);
-        console.log("✅ S3 uploaded:", s3Uri);
       } catch (err) {
-        console.warn("⚠️ S3 失败，改用直接上传到 /api/infer：", err);
+        console.warn("S3 失败，改用直接上传到 /api/infer：", err);
       }
 
       let inferRes: Response;
@@ -222,7 +220,6 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
       }
 
       const infer = await fetchJsonOrThrow(inferRes);
-      console.log("🧠 /api/infer result:", infer);
 
       if (RAW_MODE) {
         const rawText =
@@ -232,21 +229,7 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
             ? infer.raw
             : JSON.stringify(infer?.raw ?? infer, null, 2);
         handleSendMessage(rawText, chatMessages, false);
-        toast.success("已输出端点原文", { id: "xray" });
-        return;
-      }
-
-      if (infer?.warning === "unparsed") {
-        const rawText =
-          typeof infer.raw === "string"
-            ? infer.raw
-            : JSON.stringify(infer.raw, null, 2);
-        handleSendMessage(
-          `Automated image assessment (research):\n\n<raw endpoint output>\n${rawText}`,
-          chatMessages,
-          false
-        );
-        toast.info("已返回端点原文", { id: "xray" });
+        toast.success("show results", { id: "xray" });
         return;
       }
 
@@ -257,34 +240,30 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
         `P[NORMAL]=${(pN * 100).toFixed(1)}% | ` +
         `threshold=${threshold.toFixed(2)} → Conclusion: likely ${conclusion}`;
       handleSendMessage(reply, chatMessages, false);
-      toast.success("推理完成", { id: "xray" });
+      toast.success("predict complete", { id: "xray" });
     } catch (e: any) {
-      console.error("❌ X-ray inference failed:", e);
-      const msg =
-        e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
-      toast.error(`推理失败：${msg}`, { id: "xray" });
+      const msg = e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
+      toast.error(`predict fail：${msg}`, { id: "xray" });
     } finally {
       clearTimeout(timeout);
     }
   };
 
-  // CSV：上传 → /api/infer（带回退 & 超时 & 日志）
+  // CSV：上传 → /api/infer?type=csv（内部会转发到 v1 或 sagemaker）
   const handleUploadCSV = async (file: File) => {
     console.log("🔥 handleUploadCSV:", file.name, file.type, file.size);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60_000);
 
     try {
-      toast.loading("上传 CSV 并推理中…", { id: "csv" });
+      toast.loading("uploading CSV and predicting…", { id: "csv" });
 
       let s3Uri: string | null = null;
 
       try {
-        console.log("📤 S3 uploading CSV…");
         s3Uri = await uploadAndGetS3Uri(file);
-        console.log("✅ S3 uploaded:", s3Uri);
       } catch (err) {
-        console.warn("⚠️ S3 失败，改用直接上传到 /api/infer：", err);
+        console.warn("S3 失败，改用直接上传到 /api/infer：", err);
       }
 
       let inferRes: Response;
@@ -312,7 +291,6 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
       }
 
       const infer = await fetchJsonOrThrow(inferRes);
-      console.log("🧮 /api/infer CSV result:", infer);
 
       if (RAW_MODE) {
         const rawText =
@@ -322,7 +300,7 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
             ? infer.raw
             : JSON.stringify(infer?.raw ?? infer, null, 2);
         handleSendMessage(rawText, chatMessages, false);
-        toast.success("已输出端点原文", { id: "csv" });
+        toast.success("show results", { id: "csv" });
         return;
       }
 
@@ -331,16 +309,74 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
           ? infer.summary
           : JSON.stringify(infer, null, 2);
       handleSendMessage(`CSV inference result:\n${text}`, chatMessages, false);
-      toast.success("推理完成", { id: "csv" });
+      toast.success("predict complete", { id: "csv" });
     } catch (e: any) {
-      console.error("❌ CSV inference failed:", e);
-      const msg =
-        e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
+      const msg = e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
       toast.error(`推理失败：${msg}`, { id: "csv" });
     } finally {
       clearTimeout(timeout);
     }
   };
+
+  // Patient JSON：上传 → /api/rpredict-v2（v2）
+  // Patient JSON/CSV：上传 → /api/rpredict-v2，并把结果写入聊天
+const handleUploadPatient = async (file: File) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60_000);
+
+  try {
+    toast.loading("upload Patient information and predict…", { id: "patient" });
+
+    // 允许 JSON 或 CSV
+    const ext = file.name.split(".").pop()?.toLowerCase();
+    let payload: any;
+
+    if (ext === "csv" || file.type.includes("csv")) {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).filter(Boolean);
+      const headers = lines[0].split(",").map(h => h.trim());
+      const rows = lines.slice(1).map(line => {
+        const vals = line.split(",");
+        const obj: Record<string, any> = {};
+        headers.forEach((h, i) => {
+          const v = (vals[i] ?? "").trim();
+          if (/^(true|false)$/i.test(v)) obj[h] = /^true$/i.test(v);
+          else if (v === "" || /^null$/i.test(v)) obj[h] = null;
+          else if (!isNaN(Number(v))) obj[h] = Number(v);
+          else obj[h] = v;
+        });
+        return obj;
+      });
+      payload = rows.length === 1 ? rows[0] : rows;
+    } else {
+      const text = await file.text();
+      payload = JSON.parse(text);
+    }
+
+    const res = await fetch("/api/rpredict-v2", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+
+    const text = await res.text();
+    let data: any; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(data?.error || res.statusText);
+
+    // ✅ 写回聊天窗口
+    const pretty = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+    handleSendMessage(`Patient information prediction:\n${pretty}`, chatMessages, false);
+
+    toast.success("Patient model", { id: "patient" });
+  } catch (e: any) {
+    const msg = e?.name === "AbortError" ? "请求超时，请重试" : e?.message || "unknown error";
+    toast.error(`推理失败：${msg}`, { id: "patient" });
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
 
   /* ----------------------- 其它交互 ----------------------- */
 
@@ -503,14 +539,12 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
           onCompositionEnd={() => setIsTyping(false)}
         />
 
-        {/* 右侧：快捷胶囊按钮（含胸片/CSV 上传） */}
+        {/* 右侧：快捷胶囊按钮（含胸片 / CSV / Patient JSON） */}
         <QuickActions
-          onPick={(text) => {
-            handleInputChange(text);
-            handleFocusChatInput();
-          }}
-          onUploadImage={handleUploadXray}   // 直接把处理函数传进去
+          onUploadImage={handleUploadXray}
           onUploadCSV={handleUploadCSV}
+          onUploadPatient={handleUploadPatient}
+          onAppendMessage={(txt) => handleSendMessage(txt, chatMessages, false)}
         />
 
         {/* 右下角：发送/停止 */}

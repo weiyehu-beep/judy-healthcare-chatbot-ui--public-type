@@ -150,6 +150,11 @@ function(req, res) {
 }
 
 # ---------------- Endpoints ------------------
+#* @get /
+#* @serializer json
+function() {
+  list(message = "Pneumonia Lab API (v1)", ok = TRUE)
+}
 
 #* Health check
 #* @get /health
