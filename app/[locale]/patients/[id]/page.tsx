@@ -232,7 +232,8 @@ export default function PatientDetailPage({ params }: { params: { id: string } }
       const blob = await fetch(item.url).then(r => r.blob());
       const file = new File([blob], item.key.split("/").pop() || `${kind}.csv`, { type: "text/csv" });
       const fd = new FormData();
-      fd.append("csv", file);
+      fd.append("file", file, file.name);
+      fetch("/api/predict/labs", { method:"POST", body: fd });
 
       const endpoint = kind === "labs" ? "/api/predict/labs" : "/api/predict/clinical";
       const res = await fetch(endpoint, { method: "POST", body: fd });
