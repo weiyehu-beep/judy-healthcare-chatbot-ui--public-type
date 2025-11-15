@@ -1,62 +1,71 @@
-export const runtime = "nodejs";
-
+// app/api/predict/labs/route.ts
 import { NextRequest, NextResponse } from "next/server";
 
-function withTimeout(input: RequestInfo | URL, init: RequestInit = {}, ms = 20000) {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), ms);
-  return {
-    fetcher: () => fetch(input, { ...init, signal: controller.signal }),
-    clear: () => clearTimeout(id),
+const BASE = process.env.LAB_API_URL || "http://127.0.0.1:8000"; // .env.local 里配置 LAB_API_URL
+
+// 列名兼容：把老名字映射成后端需要的名字
+const headerAliases: Record<string, string> = {
+  legionella_UA_pos: "legionella_urinary_antigen_pos",
+};
+
+function parseCsvToJson(text: string) {
+  const lines = text.replace(/\r/g, "").split("\n").filter(Boolean);
+  if (!lines.length) return [];
+
+  const rawHeaders = lines[0].split(",").map(s => s.trim());
+  const headers = rawHeaders.map(h => headerAliases[h] ?? h);
+
+  const coerce = (v: string) => {
+    const t = (v ?? "").trim().replace(/^"(.*)"$/, "$1");
+    if (t === "") return null;
+    if (/^(true|false)$/i.test(t)) return /^true$/i.test(t);
+    if (/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(t)) return Number(t);
+    return t;
   };
+
+  return lines.slice(1).map(line => {
+    const cols = line.split(",");
+    const obj: Record<string, any> = {};
+    headers.forEach((h, i) => (obj[h] = coerce(cols[i] ?? "")));
+    return obj;
+  });
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const LAB_API_URL = process.env.LAB_API_URL;
-    if (!LAB_API_URL) {
-      return NextResponse.json({ error: "LAB_API_URL not set" }, { status: 500 });
+    const form = await req.formData();
+
+    // 只认 file；如果你一定要用 csv，把下一行改成 form.get("csv")
+    const file = form.get("file") as File | null;
+    if (!file) {
+      const keys = Array.from(form.keys());
+      return NextResponse.json(
+        { error: "missing file/json", received_keys: keys },
+        { status: 400 }
+      );
     }
 
-    // 既兼容 multipart(File) 也兼容 JSON({ csvText })
-    let bodyToSend: BodyInit;
-    let headers: HeadersInit;
+    const text = await file.text();
+    const arr = parseCsvToJson(text);
+    const payload = arr.length === 1 ? arr[0] : arr;
 
-    const contentType = req.headers.get("content-type") || "";
-    if (contentType.includes("multipart/form-data")) {
-      const form = await req.formData();
-      const file = form.get("csv");
-      if (!(file instanceof File)) {
-        return NextResponse.json({ error: "csv file missing" }, { status: 400 });
-      }
-      // 直接把文件转发过去
-      const fd = new FormData();
-      fd.append("file", file, file.name || "lab.csv");
-      bodyToSend = fd;
-      headers = {}; // fetch 会自动带 multipart 边界
-    } else {
-      // JSON 模式：{ csvText: string }
-      const json = await req.json().catch(() => ({}));
-      const csvText = json?.csvText as string | undefined;
-      if (!csvText) {
-        return NextResponse.json({ error: "csvText missing" }, { status: 400 });
-      }
-      bodyToSend = csvText;
-      headers = { "content-type": "text/csv" };
-    }
+    const r = await fetch(`${BASE}/predict`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
 
-    const { fetcher, clear } = withTimeout(`${LAB_API_URL}/predict`, { method: "POST", body: bodyToSend, headers }, 30000);
-    const resp = await fetcher();
-    clear();
-
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
-      return NextResponse.json({ error: "upstream error", detail: text }, { status: 502 });
-    }
-
-    const data = await resp.json();
-    return NextResponse.json(data);
+    const bodyText = await r.text();
+    return new NextResponse(bodyText, {
+      status: r.status,
+      headers: {
+        "Content-Type": r.headers.get("Content-Type") ?? "application/json",
+      },
+    });
   } catch (e: any) {
-    return NextResponse.json({ error: e?.message || "unknown error" }, { status: 500 });
+    return NextResponse.json(
+      { error: "upstream error", detail: String(e) },
+      { status: 502 }
+    );
   }
 }
