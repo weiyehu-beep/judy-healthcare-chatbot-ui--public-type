@@ -268,7 +268,7 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
 
       let inferRes: Response;
       if (s3Uri) {
-        inferRes = await fetch("/api/infer?type=csv", {
+        inferRes = await fetch("/api/predict/labs", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
@@ -283,7 +283,7 @@ export const ChatInput: FC<ChatInputProps> = ({}) => {
         const fd = new FormData();
         fd.append("file", file, file.name);
         fd.append("rawOnly", String(RAW_MODE));
-        inferRes = await fetch("/api/infer?type=csv", {
+        inferRes = await fetch("/api/predict/labs", {
           method: "POST",
           body: fd,
           signal: controller.signal

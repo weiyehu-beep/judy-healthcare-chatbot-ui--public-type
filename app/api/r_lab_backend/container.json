@@ -1,0 +1,7 @@
+{
+  "Image": "YOUR_AWS_ACCOUNT_ID.dkr.ecr.us-west-1.amazonaws.com/r-lab-backend:latest",
+  "Mode": "SingleModel",
+  "Environment": {
+    "SAGEMAKER_REGION": "us-west-1"
+  }
+}

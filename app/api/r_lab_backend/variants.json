@@ -1,0 +1,7 @@
+[
+  {
+    "ModelName": "r-lab-backend-sls-v7csv",
+    "VariantName": "AllTraffic",
+    "ServerlessConfig": { "MemorySizeInMB": 4096, "MaxConcurrency": 5 }
+  }
+]

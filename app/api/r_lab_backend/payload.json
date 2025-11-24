@@ -1,0 +1,19 @@
+[
+  {
+    "BAL_cfu_ml": 0,
+    "PSB_cfu_ml": 0,
+    "ETA_cfu_ml": 0,
+    "Lung_tissue_cfu_g": 0,
+    "BAL_semiq_meets_thresh": false,
+    "PSB_semiq_meets_thresh": false,
+    "ETA_semiq_meets_thresh": false,
+    "BAL_intracellular_bacteria_pct": 0,
+    "histopath_abscess_or_pmn": false,
+    "histopath_fungal_invasion": false,
+    "organism_identified_blood": false,
+    "organism_identified_pleural": false,
+    "resp_pathogen_detected_non_culture": false,
+    "paired_serology_fourfold_rise": false,
+    "legionella_urinary_antigen_pos": false
+  }
+]
