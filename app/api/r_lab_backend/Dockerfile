@@ -1,23 +1,20 @@
 FROM rstudio/plumber:latest
 
-# 依赖
-RUN R -e "install.packages(c('jsonlite','glmnet','dplyr'), repos='https://cloud.r-project.org')"
+RUN R -e "install.packages(c('jsonlite','dplyr','glmnet'), repos='https://cloud.r-project.org')"
 
 WORKDIR /app
 COPY api.R /app/api.R
-COPY lab_cvfit_ridge.rds /opt/ml/model/lab_cvfit_ridge.rds
-COPY lab_design_formula.rds /opt/ml/model/lab_design_formula.rds
 
-# 关键：用单引号包裹 R -e 的整段表达式，避免 $run 被 shell 展开
+# 自己启动 plumber：监听 0.0.0.0:8080（适配 SageMaker）
 RUN printf '#!/bin/bash\nR -e '\''pr <- plumber::plumb("/app/api.R"); pr$run(host="0.0.0.0", port=8080)'\''\n' \
   > /usr/local/bin/serve && chmod +x /usr/local/bin/serve
 
-# 清掉基础镜像的 ENTRYPOINT，确保直接运行我们的 serve
+# **一定要把基础 ENTRYPOINT 清掉**，否则还是会把 CMD 当“脚本名”处理
 ENTRYPOINT []
 
 EXPOSE 8080
 ENV PORT=8080
-ENV LAB_MODEL_PATH=/opt/ml/model/lab_cvfit_ridge.rds
+ENV LAB_GLM_PATH=/opt/ml/model/lab_glm_logit.rds
 ENV LAB_FORM_PATH=/opt/ml/model/lab_design_formula.rds
 
 CMD ["serve"]

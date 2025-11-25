@@ -1,44 +1,56 @@
-# api.R (ASCII-safe)
-# Start: library(plumber); pr <- plumb("api.R"); pr$setDocs("swagger"); pr$run(host="127.0.0.1", port=8000)
+# api.R — Pneumonia Risk API (R/Plumber)
+# 兼容：本地 Docker 与 AWS SageMaker（/invocations）
+# 需要文件：
+#   - models/lab_design_formula.rds      (含 formula/terms/coef_names/factor_levels)
+#   - models/lab_cvfit_ridge.rds         (可选，glmnet 模型)
+#   - models/lab_glm_logit.rds           (可选，glm 二选一)
+# 模型优先级：LAB_MODEL_PATH(env) > 默认 ridge -> 若无 -> LAB_GLM_PATH(env) > 默认 glm
 
-if (!requireNamespace("plumber", quietly = TRUE)) install.packages("plumber")
-if (!requireNamespace("jsonlite", quietly = TRUE)) install.packages("jsonlite")
-if (!requireNamespace("dplyr", quietly = TRUE)) install.packages("dplyr")
+options(stringsAsFactors = FALSE)
 
-suppressPackageStartupMessages({
-  library(plumber)
-  library(jsonlite)
-  library(dplyr)
-})
+# ---- 依赖（容器内已安装；本地直跑也做容错） ----
+req <- function(pkg) { if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg); suppressPackageStartupMessages(library(pkg, character.only = TRUE)) }
+req("plumber"); req("jsonlite"); req("dplyr")
 
-MODEL_GLMNET_PATH <- "models/lab_cvfit_ridge.rds"   # 可留着；不存在就会走 GLM
-MODEL_GLM_PATH    <- "models/lab_glm_logit.rds"
-DESIGN_PATH       <- "models/lab_design_formula.rds"
+# ---- 路径与配置（可用环境变量覆盖） ----
+MODEL_GLMNET_PATH <- Sys.getenv("LAB_MODEL_PATH", unset = "models/lab_cvfit_ridge.rds")
+MODEL_GLM_PATH    <- Sys.getenv("LAB_GLM_PATH",   unset = "models/lab_glm_logit.rds")
+DESIGN_PATH       <- Sys.getenv("LAB_FORM_PATH",  unset = "models/lab_design_formula.rds")
+THRESHOLD         <- as.numeric(Sys.getenv("LAB_THRESHOLD", "0.5"))
 
-if (!file.exists(DESIGN_PATH)) stop("missing lab_design_formula.rds")
-
+if (!file.exists(DESIGN_PATH)) stop("Missing design file: ", DESIGN_PATH)
 design_meta <- readRDS(DESIGN_PATH)
 
+# ---- 模型加载（全局缓存） ----
 USE_GLMNET <- FALSE
-model_obj <- NULL
+model_obj  <- NULL
 
-if (file.exists(MODEL_GLMNET_PATH)) {
-  if (!requireNamespace("glmnet", quietly = TRUE)) install.packages("glmnet")
-  library(glmnet)
-  model_obj <- readRDS(MODEL_GLMNET_PATH)
-  USE_GLMNET <- TRUE
-} else if (file.exists(MODEL_GLM_PATH)) {
-  model_obj <- readRDS(MODEL_GLM_PATH)
-  USE_GLMNET <- FALSE
-} else {
-  stop("missing model rds: put lab_cvfit_ridge.rds or lab_glm_logit.rds in the same folder")
+load_model <- function() {
+  # 优先使用 glmnet；不存在则尝试 glm
+  if (file.exists(MODEL_GLMNET_PATH)) {
+    req("glmnet")
+    m <- readRDS(MODEL_GLMNET_PATH)
+    assign("USE_GLMNET", TRUE, envir = .GlobalEnv)
+    assign("model_obj",  m,    envir = .GlobalEnv)
+    return(invisible(TRUE))
+  }
+  if (file.exists(MODEL_GLM_PATH)) {
+    m <- readRDS(MODEL_GLM_PATH)
+    assign("USE_GLMNET", FALSE, envir = .GlobalEnv)
+    assign("model_obj",  m,     envir = .GlobalEnv)
+    return(invisible(TRUE))
+  }
+  stop("Missing model rds: put ridge at ", MODEL_GLMNET_PATH, " or glm at ", MODEL_GLM_PATH)
 }
 
+if (is.null(model_obj)) load_model()
+
+# ---- 工具函数：字段规整 ----
 make_numeric_view <- function(df) {
   n <- nrow(df)
   na_num <- function() rep(NA_real_, n)
   has <- function(nm) nm %in% names(df)
-  
+
   temp <- dplyr::coalesce(if (has("temp_c")) df$temp_c else na_num(),
                           if (has("temp_c_max")) df$temp_c_max else na_num())
   rr   <- dplyr::coalesce(if (has("rr")) df$rr else na_num(),
@@ -52,12 +64,12 @@ make_numeric_view <- function(df) {
     },
     if (has("pao2_fio2")) df$pao2_fio2 else na_num()
   )
-  
+
   out <- df
   out$temp_c  <- temp
   out$rr      <- rr
   out$pfratio <- pfr
-  
+
   keep <- intersect(c("patient_day_id","age","temp_c","wbc","rr","pfratio",
                       "fio2","pao2","pao2_fio2","o2_device"), names(out))
   out[, keep, drop = FALSE]
@@ -77,74 +89,113 @@ normalize_o2_device <- function(x) {
   )
 }
 
-# OpenAPI info
-#* @apiTitle Pneumonia Risk API
-#* @apiDescription Predict with glm or glmnet model.
+# ---- 推理主函数：返回统一结构 ----
+run_predict <- function(newdf) {
+  if (!is.data.frame(newdf)) newdf <- as.data.frame(newdf, stringsAsFactors = FALSE)
 
-# Health check
+  newdf <- make_numeric_view(newdf)
+
+  # 类别型对齐
+  if (!is.null(design_meta$factor_levels$o2_device) && "o2_device" %in% names(newdf)) {
+    newdf$o2_device <- factor(
+      normalize_o2_device(newdf$o2_device),
+      levels = design_meta$factor_levels$o2_device
+    )
+  }
+
+  # 训练时的 target 字段不要出现在 newdata 里
+  if ("symptom_rule_met" %in% names(newdf)) newdf$symptom_rule_met <- NULL
+
+  # 预测
+  if (USE_GLMNET) {
+    # 用训练时的 formula 生成矩阵，并对齐到 coef_names
+    mm <- model.matrix(design_meta$formula, data = newdf)[, -1, drop = FALSE]
+    want <- design_meta$coef_names
+    X <- matrix(0, nrow = nrow(mm), ncol = length(want), dimnames = list(NULL, want))
+    common <- intersect(colnames(mm), want)
+    if (length(common)) X[, common] <- mm[, common, drop = FALSE]
+
+    # 兼容不同保存方式的 lambda 选择
+    s_name <- if ("lambda.min" %in% names(model_obj)) "lambda.min" else "lambda.1se"
+    p <- as.numeric(predict(model_obj, newx = X, s = s_name, type = "response"))
+  } else {
+    # glm: 使用训练 terms（优先 design_meta$terms）
+    trm <- if (!is.null(design_meta$terms)) design_meta$terms else stats::terms(model_obj)
+    trm_nr <- stats::delete.response(trm)
+    mf <- model.frame(trm_nr, data = newdf, na.action = na.pass)
+    p  <- as.numeric(predict(model_obj, newdata = mf, type = "response"))
+  }
+
+  p <- pmin(pmax(p, 0), 1) # clamp to [0,1]
+
+  # 输出结构：与前端/第二模型保持一致
+  df_out <- data.frame(
+    prob_pneumonia = round(p, 6),
+    prob_normal    = round(1 - p, 6),
+    threshold      = THRESHOLD,
+    label          = ifelse(p >= THRESHOLD, "pneumonia", "normal"),
+    stringsAsFactors = FALSE
+  )
+  rownames(df_out) <- NULL
+
+  # 单行时返回对象，多行时返回数组（更友好）
+  if (nrow(df_out) == 1L) as.list(df_out[1, , drop = FALSE]) else df_out
+}
+
+# ---- Plumber API ----
+#* @apiTitle Pneumonia Risk API
+#* @apiDescription Predict with glm/glmnet model. Endpoints: GET /ping, POST /invocations (alias: /predict)
+
+# 健康检查
 #* @get /ping
 #* @serializer json
 function(){
-  list(status="ok",
-       model=if (USE_GLMNET) "glmnet(ridge)" else "glm(logistic)")
+  list(
+    status = "ok",
+    model  = if (USE_GLMNET) "glmnet(ridge)" else "glm(logistic)",
+    threshold = THRESHOLD,
+    time = as.character(Sys.time())
+  )
 }
 
-# Root info
+# 主页
 #* @get /
 #* @serializer json
 function(){
   list(message="Pneumonia Risk API",
-       model=if (USE_GLMNET) "glmnet(ridge)" else "glm(logistic)")
+       endpoints=c("GET /ping","POST /invocations","POST /predict"),
+       model=if (USE_GLMNET) "glmnet(ridge)" else "glm(logistic)",
+       threshold=THRESHOLD)
 }
 
-# Predict
-#* @post /predict
-#* @param payload:object The JSON request body.
+# 推理（SageMaker 标准路径）
+#* @post /invocations
 #* @serializer json
-function(payload = NULL, req, res){
+function(req, res) {
   tryCatch({
-    if (!is.null(payload)) {
-      newdf <- if (is.data.frame(payload)) payload else as.data.frame(payload, stringsAsFactors = FALSE)
-    } else {
-      raw <- req$postBody
-      if (is.null(raw) || nchar(raw) == 0) return(list(error="empty body"))
-      newdf <- jsonlite::fromJSON(raw, simplifyDataFrame = TRUE)
-      if (!is.data.frame(newdf)) newdf <- as.data.frame(newdf, stringsAsFactors = FALSE)
-    }
-    
-    newdf <- make_numeric_view(newdf)
-    if (!is.null(design_meta$factor_levels$o2_device) && "o2_device" %in% names(newdf)) {
-      newdf$o2_device <- factor(
-        normalize_o2_device(newdf$o2_device),
-        levels = design_meta$factor_levels$o2_device
-      )
-    }
-   
-     # 移除 target 欄位，避免 model.frame 要求它存在
-    if ("symptom_rule_met" %in% names(newdf)) newdf$symptom_rule_met <- NULL
-    
-    if (USE_GLMNET) {
-      mm <- model.matrix(design_meta$formula, data = newdf)[, -1, drop = FALSE]
-      want <- design_meta$coef_names
-      X <- matrix(0, nrow = nrow(mm), ncol = length(want),
-                  dimnames = list(NULL, want))
-      common <- intersect(colnames(mm), want)
-      if (length(common)) X[, common] <- mm[, common, drop = FALSE]
-      p <- as.numeric(predict(model_obj, newx = X, s = "lambda.min", type = "response"))
-    } else {
-      # 取出訓練時的 terms；若設計檔沒有，就用模型本身的
-      trm <- if (!is.null(design_meta$terms)) design_meta$terms else stats::terms(model_obj)
-      trm_nr <- stats::delete.response(trm)  # 把左邊的 y 移除
-      
-      # 用「不含 response」的 terms 來建 newdata
-      mf <- model.frame(trm_nr, data = newdf, na.action = na.pass)
-      
-      # 預測一定要用剛剛的 mf（或直接 newdf 也行，但 mf 較保險）
-      p  <- as.numeric(predict(model_obj, newdata = mf, type = "response"))
-    }
-    
-    data.frame(prob = round(p, 4))
+    raw <- req$postBody
+    if (is.null(raw) || nchar(raw) == 0) return(list(error="empty body"))
+    payload <- jsonlite::fromJSON(raw, simplifyDataFrame = TRUE)
+    run_predict(payload)
   }, error = function(e){
+    res$status <- 500
+    list(error = paste0("predict failed: ", conditionMessage(e)))
+  })
+}
+
+# 兼容旧路径
+#* @post /predict
+#* @serializer json
+function(req, res) {
+  # 直接复用 /invocations
+  # plumber 会把 req 传进来，调用上面的逻辑即可
+  tryCatch({
+    raw <- req$postBody
+    if (is.null(raw) || nchar(raw) == 0) return(list(error="empty body"))
+    payload <- jsonlite::fromJSON(raw, simplifyDataFrame = TRUE)
+    run_predict(payload)
+  }, error = function(e){
+    res$status <- 500
     list(error = paste0("predict failed: ", conditionMessage(e)))
   })
 }

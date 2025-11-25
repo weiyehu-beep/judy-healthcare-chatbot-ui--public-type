@@ -1,0 +1,7 @@
+[
+  {
+    "VariantName": "AllTraffic",
+    "ModelName": "r-third-backend-v2docker-app",
+    "ServerlessConfig": { "MemorySizeInMB": 2048, "MaxConcurrency": 5 }
+  }
+]
