@@ -1,7 +1,0 @@
-[
-  {
-    "VariantName": "AllTraffic",
-    "ModelName": "r-third-backend-vclassic3-env2",
-    "ServerlessConfig": { "MemorySizeInMB": 2048, "MaxConcurrency": 5 }
-  }
-]

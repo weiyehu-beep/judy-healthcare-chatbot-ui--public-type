@@ -1,0 +1,7 @@
+{
+  "Image": "580118073904.dkr.ecr.us-west-1.amazonaws.com/r-third-backend:glmonly-v1",
+  "Environment": {
+    "LAB_FORM_PATH": "/app/models/lab_design_formula.rds",
+    "LAB_GLM_PATH": "/app/models/lab_glm_logit.rds"
+  }
+}

@@ -1,23 +1,43 @@
 // app/api/predict/clinical/route.ts
 import { NextRequest, NextResponse } from "next/server";
+import {
+  SageMakerRuntimeClient,
+  InvokeEndpointCommand
+} from "@aws-sdk/client-sagemaker-runtime";
 
 export const runtime = "nodejs";
+
+/* ---------- SageMaker config ---------- */
+const REGION = process.env.AWS_REGION || "us-west-1";
+// 记得在 .env.local 里配置：CLINICAL_ENDPOINT=r-third-backend-sls-endpoint
+const ENDPOINT_NAME =
+  process.env.CLINICAL_ENDPOINT || "r-third-backend-sls-endpoint";
+
+const smClient = new SageMakerRuntimeClient({ region: REGION });
 
 /* ---------- CSV helpers ---------- */
 function parseCsvToRows(csv: string): string[][] {
   const lines = csv.replace(/\r/g, "").split("\n").filter(Boolean);
   const rows: string[][] = [];
   for (const line of lines) {
-    let cur = "", inQ = false;
+    let cur = "";
+    let inQ = false;
     const row: string[] = [];
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
       if (ch === '"') {
-        if (inQ && line[i + 1] === '"') { cur += '"'; i++; }
-        else inQ = !inQ;
+        if (inQ && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQ = !inQ;
+        }
       } else if (ch === "," && !inQ) {
-        row.push(cur); cur = "";
-      } else cur += ch;
+        row.push(cur);
+        cur = "";
+      } else {
+        cur += ch;
+      }
     }
     row.push(cur);
     rows.push(row);
@@ -27,11 +47,11 @@ function parseCsvToRows(csv: string): string[][] {
 
 function rowsToObjects(rows: string[][]): any[] {
   if (!rows.length) return [];
-  const headers = rows[0].map(h => h.trim());
+  const headers = rows[0].map((h) => h.trim());
   const out: any[] = [];
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
-    if (!r.length || r.every(c => c.trim() === "")) continue;
+    if (!r.length || r.every((c) => c.trim() === "")) continue;
     const obj: any = {};
     for (let j = 0; j < headers.length; j++) {
       const k = headers[j];
@@ -46,41 +66,12 @@ function rowsToObjects(rows: string[][]): any[] {
   return out;
 }
 
-/* ---------- Normalize backend response to { probability, label } ---------- */
-function normalizeClinical(d: any) {
-  const obj = Array.isArray(d) ? (d[0] ?? {}) : (d ?? {});
-  let p =
-    obj.prob ??
-    obj.probability ??
-    obj.p_clinical ??
-    obj.p ??
-    obj.p_lab; // 兜底兼容
-
-  if (typeof p === "number" && p > 1) p = p / 100; // 0~100 → 0~1
-  const threshold = typeof obj.threshold === "number" ? obj.threshold : 0.5;
-  const label =
-    typeof p === "number"
-      ? (p >= threshold ? "PNEUMONIA" : "NORMAL")
-      : "UNKNOWN";
-
-  return {
-    probability: typeof p === "number" ? p : undefined, // 0~1
-    label,
-    threshold,
-    raw: d, // 保留原始返回，便于排查
-  };
-}
-
 /* ---------- Route ---------- */
 export async function POST(req: NextRequest) {
   try {
-    const base =
-      process.env.CLINICAL_API_URL ||
-      process.env.NEXT_PUBLIC_CLINICAL_API ||
-      "";
-    if (!base) {
+    if (!ENDPOINT_NAME) {
       return NextResponse.json(
-        { error: "CLINICAL_API_URL not set" },
+        { error: "CLINICAL_ENDPOINT not set" },
         { status: 500 }
       );
     }
@@ -91,31 +82,48 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "missing 'file'" }, { status: 400 });
     }
 
-    // 1) 解析 CSV → JSON
+    // 1) 解析 CSV → JSON 数组
     const text = await file.text();
     const rows = parseCsvToRows(text);
-    const payload = rowsToObjects(rows);
+    const objs = rowsToObjects(rows);
+    if (!objs.length) {
+      return NextResponse.json({ error: "empty CSV" }, { status: 400 });
+    }
 
-    // 2) 调 Clinical R 后端（它收 JSON 的 /predict）
-    const r = await fetch(`${base}/predict`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+    // 通常只有 1 行，直接取第一条；多行就发整个数组，让 R 自己处理
+    const payload = objs.length === 1 ? objs[0] : objs;
+
+    // 2) 调 SageMaker 端点
+    const cmd = new InvokeEndpointCommand({
+      EndpointName: ENDPOINT_NAME,
+      ContentType: "application/json",
+      Body: Buffer.from(JSON.stringify(payload))
     });
 
-    const bodyText = await r.text();
-    if (!r.ok) {
+    const resp = await smClient.send(cmd);
+    const bodyText = new TextDecoder("utf-8").decode(
+      resp.Body as Uint8Array
+    );
+
+    let data: any;
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      // R 理论上一定给 JSON，这里只是兜底
       return NextResponse.json(
-        { error: `clinical backend ${r.status}`, body: bodyText.slice(0, 500) },
+        { error: "non-json from model", raw: bodyText.slice(0, 500) },
         { status: 500 }
       );
     }
 
-    // 3) 规范化为 { probability, label }
-    let data: any;
-    try { data = JSON.parse(bodyText); } catch { data = bodyText; }
-    return NextResponse.json(normalizeClinical(data));
+    // R 返回的是 [ { prob_pneumonia, prob_normal, threshold, label } ]
+    const first = Array.isArray(data) ? data[0] : data;
+
+    return NextResponse.json(first);
   } catch (e: any) {
-    return NextResponse.json({ error: e?.message || String(e) }, { status: 500 });
+    return NextResponse.json(
+      { error: e?.message || String(e) },
+      { status: 500 }
+    );
   }
 }

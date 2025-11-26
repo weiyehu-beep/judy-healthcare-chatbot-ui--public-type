@@ -1,8 +1,0 @@
-{
-  "Image": "580118073904.dkr.ecr.us-west-1.amazonaws.com/r-third-backend:vclassic3",
-  "Environment": {
-    "LAB_GLM_PATH": "/opt/ml/model/lab_glm_logit.rds",
-    "LAB_FORM_PATH": "/opt/ml/model/lab_design_formula.rds",
-    "LAB_MODEL_PATH": "/opt/ml/model/__no_ridge__.rds"
-  }
-}

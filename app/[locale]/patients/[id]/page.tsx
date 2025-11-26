@@ -150,28 +150,6 @@ function extractImageResult(rawIn: any): ImageResult {
 }
 
 /* ---------- Lab/Clinical 结果“鲁棒解析” ---------- */
-function deepGet(obj: any, keys: string[]): any {
-  if (!obj || typeof obj !== "object") return undefined;
-  const q: any[] = [obj];
-  const seen = new Set<any>();
-  while (q.length) {
-    const cur = q.shift();
-    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
-    seen.add(cur);
-    for (const k of keys) {
-      if (Object.prototype.hasOwnProperty.call(cur, k)) return cur[k];
-    }
-    for (const v of Object.values(cur)) {
-      if (typeof v === "object") q.push(v);
-      else if (typeof v === "string") {
-        const parsed = parseLooseObjectFromMessage(v) ?? parseMaybeJSON(v);
-        if (parsed && typeof parsed === "object") q.push(parsed);
-      }
-    }
-  }
-  return undefined;
-}
-
 function labelBadgeColor(label?: string) {
   const L = safeUpper(label);
   if (L === "NORMAL") return "bg-emerald-600";
@@ -319,7 +297,6 @@ export default function PatientDetailPage({
   }
 
   useEffect(() => {
-    // patientId 变化时重新拉取
     refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [patientId]);
@@ -498,9 +475,9 @@ export default function PatientDetailPage({
 
       const endpoint =
         kind === "labs" ? "/api/predict/labs" : "/api/predict/clinical";
+
       const r = await fetch(endpoint, { method: "POST", body: fd });
 
-      // 容错读取
       const txt = await r.text();
       let data: any;
       try {
@@ -509,8 +486,19 @@ export default function PatientDetailPage({
         data = { __raw_text: txt };
       }
 
-      if (kind === "labs") setLabResp(data);
-      else setClinicalResp(data);
+      // 如果后端返回 error 字段，直接抛出
+      if (!r.ok) {
+        const msg = (data && (data.error || data.message)) || `HTTP ${r.status}`;
+        throw new Error(msg);
+      }
+
+      if (kind === "labs") {
+        setLabResp(data);
+      } else {
+        // SageMaker 可能返回 [ { prob_pneumonia:..., ... } ]
+        const payload = Array.isArray(data) ? data[0] : data;
+        setClinicalResp(payload);
+      }
     } catch (e: any) {
       alert(e?.message || "Prediction failed");
     } finally {

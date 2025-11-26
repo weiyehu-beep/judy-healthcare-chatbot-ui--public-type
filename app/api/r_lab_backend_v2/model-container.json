@@ -1,8 +1,0 @@
-{
-  "Image": "580118073904.dkr.ecr.us-west-1.amazonaws.com/r-third-backend:v2docker",
-  "Environment": {
-    "LAB_GLM_PATH": "/app/models/lab_glm_logit.rds",
-    "LAB_FORM_PATH": "/app/models/lab_design_formula.rds",
-    "LAB_MODEL_PATH": "/app/models/__no_ridge__.rds"
-  }
-}
