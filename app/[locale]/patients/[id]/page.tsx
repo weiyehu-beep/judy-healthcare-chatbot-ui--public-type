@@ -546,11 +546,13 @@ export default function PatientDetailPage({
 
   const clinProb = (() => {
     let p = clinicalResp?.prob_pneumonia ?? clinicalResp?.probability;
-    if (typeof p === "number" && p > 1) p = p / 100; // 兼容百分比/0-1 两种
-    return typeof p === "number" ? p * 100 : 0;
+    if (typeof p !== "number") return null;  
+    if (p > 1) p = p / 100;  
+    return p * 100;
   })();
 
-  const clinLabel = clinProb > 50 ? "PNEUMONIA" : "NORMAL";
+  const clinLabel = 
+    clinProb == null ? "-" : clinProb > 50 ? "PNEUMONIA" : "NORMAL";
 
   /* ---------- Render ---------- */
   return (
